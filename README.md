@@ -104,8 +104,24 @@ Only the links in this file and in the metainfo file point here.
    `Build (aarch64)`. Without the ruleset, updates merge without waiting for the builds.
 8. In a fork, enable the workflows on the Actions tab.
 
+## Credits
+
+This package builds on [francoism90/flatpaks](https://github.com/francoism90/flatpaks), which published
+Claude Desktop as a Flatpak until November 2026. These parts come from there:
+
+| Part | Purpose | Changes here |
+|---|---|---|
+| `ai.claude.desktop.yml` | Build recipe and permissions | `host-spawn` as a release binary instead of a Go build |
+| `claude-desktop.sh` | Starts the app and points Claude Code to the host shell | none |
+| `host-shell.sh`, `host-bash.sh` | Run the terminal and shell commands on the host | none |
+| `host-git.sh` | Runs `git` on the host | passes on all `GIT_*` variables, which worktrees need |
+| Desktop file, metainfo, icons | Menu entry and app details | links and release list |
+| `flatpaks.yml`, `update-checker.yml`, `make-site.sh` | Build, sign, publish, look for updates | second architecture, smoke test, app token |
+
+The version lookup in `bin/bump-runtime` follows
+[jennifgcrl/claude-desktop-flatpak](https://github.com/jennifgcrl/claude-desktop-flatpak).
+
 ## License
 
-[MIT](LICENSE) for the packaging files, based on
-[francoism90/flatpaks](https://github.com/francoism90/flatpaks). Claude Desktop is proprietary software of
-Anthropic PBC.
+[MIT](LICENSE) for the packaging files. The copyright notice is the one from francoism90/flatpaks.
+Claude Desktop is proprietary software of Anthropic PBC.

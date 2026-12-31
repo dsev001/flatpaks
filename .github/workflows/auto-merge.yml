@@ -1,0 +1,29 @@
+name: Auto Merge
+
+on: pull_request
+
+permissions:
+  contents: read
+
+jobs:
+  auto-merge:
+    name: Enable auto-merge
+    # BOT_LOGIN is a repository variable: the login of the GitHub App's bot user.
+    if: ${{ github.event.pull_request.user.login == vars.BOT_LOGIN || github.event.pull_request.user.login == 'dependabot[bot]' }}
+    runs-on: ubuntu-latest
+    steps:
+      # GITHUB_TOKEN is not enough: its merges do not start the publishing run on
+      # main, and it may not merge changes to workflow files. For Dependabot pull
+      # requests both secrets must also exist as Dependabot secrets.
+      - name: Create app token
+        id: app
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+
+      - name: Enable auto-merge
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: gh pr merge --auto --squash "$PR_URL"

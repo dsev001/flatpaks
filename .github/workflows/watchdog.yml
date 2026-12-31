@@ -1,0 +1,152 @@
+name: Watchdog
+
+on:
+  schedule:
+    - cron: "0 12 * * *" # daily
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash # with pipefail
+
+jobs:
+  watch:
+    name: Look for stalled updates
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create app token
+        id: app
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+
+      - name: Install ostree
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ostree
+
+      # flatpak shows the version only for the architecture it runs on, so read
+      # the signed appstream data directly.
+      - name: Published version
+        env:
+          APT: https://downloads.claude.ai/claude-desktop/apt/stable
+        run: |
+          site="https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}"
+          if ! curl -fsSL "$site/index.flatpakrepo" | sed -n 's/^GPGKey=//p' | base64 -d > key.gpg; then
+            echo "- Published version: $site/index.flatpakrepo is not usable." >> findings.md
+            exit 0
+          fi
+          ostree init --repo=remote --mode=archive
+          ostree --repo=remote remote add --gpg-import=key.gpg published "$site/repo"
+          for pair in x86_64:amd64 aarch64:arm64; do
+            arch="${pair%:*}"
+            deb="${pair#*:}"
+            published=""
+            if ostree --repo=remote pull published "appstream2/$arch"; then
+              ostree --repo=remote cat "published:appstream2/$arch" /appstream.xml > appstream.xml
+              published="$(sed -nE 's/.*<release [^>]*version="([^"]+)".*/\1/p' appstream.xml | sort -V | tail -n1)"
+            fi
+            if [ -z "$published" ]; then
+              echo "- Published version ($arch): no version found in the remote." >> findings.md
+              continue
+            fi
+            curl -fsSL "$APT/dists/stable/main/binary-$deb/Packages" \
+              | sed -n 's/^Version: //p' | sort -Vu > versions
+            latest="$(tail -n1 versions)"
+            echo "$arch: published $published, latest $latest"
+            # The clock starts with the first release that is missing here, so
+            # frequent releases cannot hide a stall.
+            missed="$({ cat versions; echo "$published"; } | sort -Vu \
+              | awk -v p="$published" 'found && !n++ { print } $0 == p { found = 1 }')"
+            [ -n "$missed" ] || continue
+            released="$(curl -fsSI "$APT/pool/main/c/claude-desktop/claude-desktop_${missed}_$deb.deb" \
+              | tr -d '\r' | sed -n 's/^last-modified: //Ip')"
+            age=$(( ($(date +%s) - $(date -d "$released" +%s)) / 86400 ))
+            if [ "$age" -gt 3 ]; then
+              echo "- Published version ($arch): $published, latest is $latest. $missed came out $age days ago." >> findings.md
+            fi
+          done
+
+      - name: Workflow runs
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          for workflow in flatpaks.yml update-checker.yml bump-runtime.yml; do
+            run="$(gh run list --workflow "$workflow" --branch main --status completed --limit 1 \
+              --json conclusion,url --jq '.[] | "\(.conclusion) \(.url)"')"
+            case "$run" in
+              "success "*) ;;
+              "") echo "- Workflow $workflow: no finished run on main." >> findings.md ;;
+              *) echo "- Workflow $workflow: last run ended with ${run%% *}: ${run#* }" >> findings.md ;;
+            esac
+          done
+
+      - name: Open bot pull requests
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          BOT_LOGIN: ${{ vars.BOT_LOGIN }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/pulls?state=open&per_page=100" | jq -r --arg bot "$BOT_LOGIN" '
+            .[]
+            | select(.user.login == $bot or .user.login == "dependabot[bot]")
+            | select(now - (.created_at | fromdateiso8601) > 2 * 86400)
+            | "- Pull request open for more than 2 days: \(.html_url)"' >> findings.md
+
+      - name: Report
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          GH_REPO: ${{ github.repository }}
+          TITLE: "Watchdog: updates stalled"
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          issue="$(gh issue list --state open --limit 100 --json number,title \
+            --jq ".[] | select(.title == \"$TITLE\") | .number" | head -n1)"
+          if [ -s findings.md ]; then
+            printf '\nRun: %s\n' "$RUN_URL" >> findings.md
+            cat findings.md
+            if [ -n "$issue" ]; then
+              gh issue comment "$issue" --body-file findings.md
+            else
+              gh issue create --title "$TITLE" --body-file findings.md
+            fi
+          elif [ -n "$issue" ]; then
+            gh issue close "$issue" --comment "All checks pass again. Run: $RUN_URL"
+          fi
+
+      # GitHub disables scheduled workflows in public repositories after 60 days
+      # without repository activity. It does not document whether enabling a
+      # workflow counts as activity, so after 30 quiet days an empty commit goes
+      # through a pull request as well.
+      - name: Keep scheduled workflows enabled
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          GH_REPO: ${{ github.repository }}
+          BRANCH: ci/keepalive
+          TITLE: "ci: keep scheduled workflows active"
+        run: |
+          api="repos/$GITHUB_REPOSITORY"
+          gh api "$api/actions/workflows" \
+            --jq '.workflows[] | select(.path | startswith(".github/workflows/")) | .id' \
+            | while read -r id; do
+                gh api -X PUT "$api/actions/workflows/$id/enable"
+              done
+
+          head="$(gh api "$api/commits/main")"
+          quiet="$(jq '(now - (.commit.committer.date | fromdateiso8601)) / 86400 | floor' <<< "$head")"
+          echo "Last commit on main: $quiet days ago"
+          if [ "$quiet" -lt 30 ] || [ -n "$(gh pr list --head "$BRANCH" --state open --json number --jq '.[].number')" ]; then
+            exit 0
+          fi
+          commit="$(gh api "$api/git/commits" -f message="$TITLE" \
+            -f tree="$(jq -r .commit.tree.sha <<< "$head")" \
+            -f "parents[]=$(jq -r .sha <<< "$head")" --jq .sha)"
+          gh api "$api/git/refs" -f ref="refs/heads/$BRANCH" -f sha="$commit" --silent \
+            || gh api -X PATCH "$api/git/refs/heads/$BRANCH" -f sha="$commit" -F force=true --silent
+          gh pr create --head "$BRANCH" --base main --title "$TITLE" \
+            --body "Empty commit. GitHub disables scheduled workflows after 60 days without repository activity."

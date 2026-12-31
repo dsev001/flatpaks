@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# bump-runtime: raise the pins that flatpak-external-data-checker does not track.
+#
+#   - runtime-version and base-version in the manifest, and the tag of the build
+#     container. All three move together, to the newest NN.NN that exists both as
+#     a BaseApp branch and as a container tag.
+#   - the digest of the flatpak-external-data-checker image
+#
+# Edits the files in place. Without a newer version the tree stays unchanged.
+
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+MANIFEST=src/ai.claude.desktop/ai.claude.desktop.yml
+BUILD_WORKFLOW=.github/workflows/flatpaks.yml
+CHECKER_WORKFLOW=.github/workflows/update-checker.yml
+BUILD_IMAGE=flathub-infra/flatpak-github-actions
+CHECKER_IMAGE=flathub/flatpak-external-data-checker
+
+ghcr() { # <image> <path> [curl options]
+    local image="$1" path="$2" token
+    shift 2
+    token="$(curl -fsSL "https://ghcr.io/token?scope=repository:$image:pull" | jq -r .token)"
+    curl -fsSL -H "Authorization: Bearer $token" "$@" "https://ghcr.io/v2/$image/$path"
+}
+
+version="$(comm -12 \
+    <(git ls-remote --heads https://github.com/flathub/org.electronjs.Electron2.BaseApp 'branch/*' |
+        sed -nE 's#.*refs/heads/branch/([0-9]{2}\.[0-9]{2})$#\1#p' | sort) \
+    <(ghcr "$BUILD_IMAGE" 'tags/list?n=1000' |
+        jq -r '.tags[]' | sed -nE 's#^freedesktop-([0-9]{2}\.[0-9]{2})$#\1#p' | sort) |
+    tail -n1)"
+[[ -n "$version" ]] || { echo "bump-runtime: no common runtime version found" >&2; exit 1; }
+
+digest="$(ghcr "$CHECKER_IMAGE" manifests/latest --head \
+    -H 'Accept: application/vnd.oci.image.index.v1+json' |
+    tr -d '\r' | sed -nE 's/^docker-content-digest: (sha256:[0-9a-f]{64})$/\1/ip')"
+[[ -n "$digest" ]] || { echo "bump-runtime: no digest for $CHECKER_IMAGE" >&2; exit 1; }
+
+sed -i.bak -E "s/^(runtime-version|base-version): '[0-9.]+'$/\1: '$version'/" "$MANIFEST"
+sed -i.bak -E "s#($BUILD_IMAGE:freedesktop-)[0-9.]+#\1$version#" "$BUILD_WORKFLOW"
+sed -i.bak -E "s#($CHECKER_IMAGE@)sha256:[0-9a-f]{64}#\1$digest#" "$CHECKER_WORKFLOW"
+rm "$MANIFEST.bak" "$BUILD_WORKFLOW.bak" "$CHECKER_WORKFLOW.bak"
+
+echo "runtime $version"
+echo "checker $digest"

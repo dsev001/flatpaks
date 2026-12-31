@@ -1,0 +1,41 @@
+name: Update Checker
+
+on:
+  schedule:
+    - cron: "0 6 * * *" # daily at 06:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Check sources
+    runs-on: ubuntu-latest
+    steps:
+      # A pull request opened with GITHUB_TOKEN does not start CI on its own,
+      # and auto-merge would wait forever. The app token does.
+      - name: Create app token
+        id: app
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # Pinned by digest because it runs with write access. bin/bump-runtime
+      # raises the digest.
+      - name: Check and update sources
+        uses: docker://ghcr.io/flathub/flatpak-external-data-checker@sha256:2f433e4fc2d2db0ef1a8750d41c63f5bde7af669b6a4be8ff8fa44ee58941ef7
+        env:
+          GIT_AUTHOR_NAME: ${{ steps.app.outputs.app-slug }}[bot]
+          GIT_COMMITTER_NAME: ${{ steps.app.outputs.app-slug }}[bot]
+          GIT_AUTHOR_EMAIL: ${{ steps.app.outputs.app-slug }}[bot]@users.noreply.github.com
+          GIT_COMMITTER_EMAIL: ${{ steps.app.outputs.app-slug }}[bot]@users.noreply.github.com
+          GITHUB_TOKEN: ${{ steps.app.outputs.token }}
+        with:
+          args: --update --never-fork src/ai.claude.desktop/ai.claude.desktop.yml

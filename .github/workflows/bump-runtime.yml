@@ -1,0 +1,50 @@
+name: Bump Runtime
+
+on:
+  schedule:
+    - cron: "0 4 * * 1" # weekly
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  bump:
+    name: Bump runtime and pins
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create app token
+        id: app
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          token: ${{ steps.app.outputs.token }}
+
+      - name: Bump
+        run: bin/bump-runtime
+
+      - name: Open pull request
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          BOT: ${{ steps.app.outputs.app-slug }}[bot]
+          BRANCH: ci/bump-runtime
+          TITLE: "ci: bump runtime and pinned images"
+        run: |
+          if git diff --quiet; then
+            echo "Everything is up to date."
+            exit 0
+          fi
+          git config user.name "$BOT"
+          git config user.email "$BOT@users.noreply.github.com"
+          git switch -c "$BRANCH"
+          git commit -am "$TITLE"
+          git push --force origin "$BRANCH"
+          if [ -z "$(gh pr list --head "$BRANCH" --state open --json number --jq '.[].number')" ]; then
+            gh pr create --head "$BRANCH" --base main --title "$TITLE" \
+              --body "Newest runtime, base app, build container and update checker image, found by bin/bump-runtime."
+          fi

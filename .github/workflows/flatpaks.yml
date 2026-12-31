@@ -1,0 +1,152 @@
+name: Flatpaks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    # Every build is a new commit, and every new commit makes clients download
+    # the .deb again. So only changes to the package itself publish.
+    paths:
+      - "src/**"
+      - ".github/workflows/flatpaks.yml"
+  schedule:
+    - cron: "0 2 * * 0" # weekly, picks up BaseApp updates
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # never cancel a run on main: it may be halfway through publishing
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    # The ruleset on main requires these job names. Keep them stable.
+    name: Build (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    container:
+      # bin/bump-runtime keeps this tag equal to runtime-version in the manifest.
+      image: ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-26.08
+      options: --privileged
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      # The image ships runtimes in a lower overlay layer. Updating them there
+      # fails with EXDEV, so copy them into the writable layer first.
+      - name: Make the preinstalled runtimes writable
+        run: |
+          cp -a /var/lib/flatpak /var/lib/flatpak.rw
+          rm -rf /var/lib/flatpak
+          mv /var/lib/flatpak.rw /var/lib/flatpak
+
+      - name: Build
+        uses: flatpak/flatpak-github-actions/flatpak-builder@v6
+        with:
+          manifest-path: src/ai.claude.desktop/ai.claude.desktop.yml
+          arch: ${{ matrix.arch }}
+          repo-dir: repo
+          branch: stable
+          build-bundle: false
+          upload-artifact: false
+
+      # Installing downloads the real .deb and runs apply_extra.
+      - name: Smoke test
+        run: |
+          for script in src/ai.claude.desktop/*.sh; do
+            sh -n "$script"
+          done
+          flatpak remote-add --no-gpg-verify smoke-test "$PWD/repo"
+          flatpak install --noninteractive smoke-test ai.claude.desktop
+          flatpak info ai.claude.desktop
+          dbus-run-session flatpak run --command=sh ai.claude.desktop \
+            -c 'test -x /app/extra/claude-desktop && /app/bin/host-spawn --version'
+
+      - name: Pack repository
+        run: tar -cf "repo-${{ matrix.arch }}.tar" repo
+
+      - name: Upload repository
+        uses: actions/upload-artifact@v7
+        with:
+          name: repo-${{ matrix.arch }}
+          path: repo-${{ matrix.arch }}.tar
+
+  publish:
+    name: Publish
+    needs: build
+    if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    container:
+      image: ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-26.08
+      options: --privileged
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Download repositories
+        uses: actions/download-artifact@v8
+        with:
+          pattern: repo-*
+          merge-multiple: true
+
+      # Only app/ and runtime/ refs are taken over. The builds also contain
+      # unsigned appstream refs; build-update-repo would keep those when their
+      # content is unchanged, and clients reject unsigned commits.
+      - name: Merge repositories
+        run: |
+          ostree init --repo=repo --mode=archive
+          for arch in x86_64 aarch64; do
+            mkdir "$arch"
+            tar -xf "repo-$arch.tar" -C "$arch"
+            refs="$(ostree --repo="$arch/repo" refs | grep -E '^(app|runtime)/')"
+            # shellcheck disable=SC2086 # one argument per ref
+            ostree --repo=repo pull-local "$arch/repo" $refs
+          done
+          ostree --repo=repo refs
+
+      - name: Import GPG key
+        id: gpg
+        uses: crazy-max/ghaction-import-gpg@v7
+        with:
+          gpg_private_key: ${{ secrets.GPG_PRIVATE_KEY }}
+          passphrase: ${{ secrets.GPG_PASSPHRASE }}
+
+      - name: Sign
+        env:
+          FINGERPRINT: ${{ steps.gpg.outputs.fingerprint }}
+        run: |
+          flatpak build-sign --gpg-sign="$FINGERPRINT" repo
+          flatpak build-update-repo --gpg-sign="$FINGERPRINT" --prune repo
+
+      - name: Assemble site
+        env:
+          FINGERPRINT: ${{ steps.gpg.outputs.fingerprint }}
+        run: bin/make-site.sh repo _site "$FINGERPRINT"
+
+      - name: Upload site
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: _site
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5
